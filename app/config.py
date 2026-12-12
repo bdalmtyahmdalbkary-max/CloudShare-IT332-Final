@@ -94,6 +94,10 @@ class Config:
     # storage path can be executed and verified without an AWS account, and it is
     # also how an offline lab or a local demo runs.
     S3_ENDPOINT_URL = os.environ.get("S3_ENDPOINT_URL", "").strip()
+    # Server-side encryption requested on every upload. AWS S3 always accepts
+    # ``AES256``; some S3-compatible servers (MinIO without a KMS) reject the
+    # header, so it can be cleared for such a backend instead of failing uploads.
+    S3_SERVER_SIDE_ENCRYPTION = os.environ.get("S3_SERVER_SIDE_ENCRYPTION", "AES256").strip()
 
     # Heartbeat timing. The failure timeout must be a clear multiple of the
     # interval so a single delayed packet cannot trigger a false election.

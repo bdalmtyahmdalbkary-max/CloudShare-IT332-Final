@@ -68,7 +68,8 @@ Docker, Docker Compose, Nginx (bonus), AWS EC2 Ubuntu 22.04, Amazon S3, IAM.
 ## 7. Requirements
 
 * Docker Engine 24+ with the Compose plugin.
-* An AWS account with permission to create S3 buckets, IAM roles and EC2 instances.
+* For the cloud deployment: an AWS account with permission to create S3 buckets, IAM roles and EC2
+  instances. **Not required** for the local MinIO run in §9.1, which needs no account or card.
 * Python 3.12 for running the tests outside Docker.
 * Outbound HTTPS from EC2 to S3 (or an S3 gateway VPC endpoint).
 
@@ -107,6 +108,40 @@ flask run --host 0.0.0.0 --port 5000
 
 Single-node mode has no peers, so it starts as its own coordinator. The election endpoints respond but
 cannot demonstrate failover; use Docker for that.
+
+### 9.1 Full run without an AWS account (MinIO)
+
+An AWS account needs a credit or debit card for identity verification, so the project also ships a
+self-hosted object store. This path runs the **same image and the same code** as EC2 — only the storage
+endpoint and credentials change — and needs no cloud account, card, or outbound AWS access.
+
+```bash
+chmod +x scripts/*.sh
+./scripts/start_local.sh              # MinIO + node1 + node2, console on :8000
+./scripts/start_local.sh --with-nginx # same, plus the bonus load balancer on :80
+./scripts/stop_local.sh               # stop, keep uploaded files
+./scripts/stop_local.sh --wipe        # stop and delete the storage volume
+```
+
+| Service | Address |
+|---|---|
+| Operator console (node1) | `http://localhost:8000` |
+| Second node | `http://localhost:8001` |
+| MinIO S3 API | `http://localhost:9000` |
+| MinIO web console | `http://localhost:9001` (user `cloudshare`, password `cloudshare-local-secret`) |
+| Nginx (optional profile) | `http://localhost` |
+
+`scripts/start_local.sh` copies `.env.local.example` to `.env` on first run and creates the bucket
+`cloudshare-it332-local` through the `minio-init` service. Files live in the `cloudshare-minio-data`
+volume, so they survive a restart.
+
+The only behavioural difference from AWS is encryption: MinIO without a KMS rejects the `AES256` upload
+header, so `S3_SERVER_SIDE_ENCRYPTION` is left empty in the local compose file. On AWS the variable is
+unset, so `AES256` is still requested on every upload, and `scripts/verify_storage.py` asserts it.
+
+To point the same stack at any other S3-compatible provider (Cloudflare R2, Backblaze B2, DigitalOcean
+Spaces, Wasabi) set `S3_ENDPOINT_URL`, `S3_BUCKET`, `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` for a
+real endpoint instead of the local MinIO defaults.
 
 ## 10. Docker setup
 

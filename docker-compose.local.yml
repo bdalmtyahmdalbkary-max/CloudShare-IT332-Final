@@ -1,0 +1,169 @@
+# Local, no-cloud run: identical application images plus a self-hosted MinIO
+# object store. No AWS account, no credit card, no outbound access required.
+#
+#   docker compose -f docker-compose.local.yml up --build
+#   console: http://localhost:8000   MinIO console: http://localhost:9001
+#
+# This file only adds a storage backend and local credentials. The production
+# deployment (docker-compose.yml + EC2 instance role) is untouched, and the
+# application code is byte-for-byte the same in both.
+services:
+  # Self-hosted S3 API. Persistence lives in the named volume so uploaded files
+  # survive a container restart, which is what makes a demo repeatable.
+  minio:
+    image: minio/minio:RELEASE.2024-09-13T20-26-02Z
+    container_name: cloudshare-minio
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-cloudshare}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-cloudshare-local-secret}
+    ports:
+      - "9000:9000"   # S3 API
+      - "9001:9001"   # web console
+    volumes:
+      - cloudshare-minio-data:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 10s
+      timeout: 4s
+      retries: 6
+      start_period: 10s
+    restart: unless-stopped
+    networks:
+      - cloudshare-net
+
+  # Creates the bucket once MinIO answers, then exits. Idempotent on re-run.
+  minio-init:
+    image: minio/mc:RELEASE.2024-09-16T17-43-14Z
+    container_name: cloudshare-minio-init
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: >
+      /bin/sh -c "
+      mc alias set local http://minio:9000 \"$$MINIO_ROOT_USER\" \"$$MINIO_ROOT_PASSWORD\" &&
+      mc mb --ignore-existing local/cloudshare-it332-local &&
+      echo 'bucket ready: cloudshare-it332-local';
+      "
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-cloudshare}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-cloudshare-local-secret}
+    restart: "no"
+    networks:
+      - cloudshare-net
+
+  node1:
+    build: .
+    image: cloudshare-node:latest
+    container_name: cloudshare-node1
+    depends_on:
+      minio-init:
+        condition: service_completed_successfully
+    environment:
+      # Development mode keeps the local run frictionless; production rules stay
+      # enforced by docker-compose.yml on EC2.
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+      NODE_ID: node1
+      NODE_PRIORITY: "10"
+      NODE_PORT: "5000"
+      PEERS: "node2"
+      PEER_PRIORITIES: "node2=20"
+      S3_BUCKET: ${S3_BUCKET:-cloudshare-it332-local}
+      S3_PREFIX: ${S3_PREFIX:-uploads/}
+      AWS_REGION: ${AWS_REGION:-us-east-1}
+      # Path-style addressing to the MinIO service name inside the bridge network.
+      S3_ENDPOINT_URL: ${S3_ENDPOINT_URL:-http://minio:9000}
+      # Static credentials are acceptable here because the endpoint is local; on
+      # EC2 the instance role supplies them instead and this block is absent.
+      AWS_ACCESS_KEY_ID: ${MINIO_ROOT_USER:-cloudshare}
+      AWS_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:-cloudshare-local-secret}
+      # MinIO without a KMS rejects the AES256 header, so encryption is optional
+      # here and stays on by default in the AWS deployment.
+      S3_SERVER_SIDE_ENCRYPTION: ${S3_SERVER_SIDE_ENCRYPTION:-}
+      HEARTBEAT_INTERVAL_SECONDS: ${HEARTBEAT_INTERVAL_SECONDS:-2}
+      FAILURE_TIMEOUT_SECONDS: ${FAILURE_TIMEOUT_SECONDS:-6}
+      ELECTION_TIMEOUT_SECONDS: ${ELECTION_TIMEOUT_SECONDS:-6}
+      MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-25}
+      INTERNAL_TOKEN: ${INTERNAL_TOKEN:-local-dev-token-used-only-for-docker-network}
+    ports:
+      - "8000:5000"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:5000/healthz"]
+      interval: 15s
+      timeout: 4s
+      retries: 3
+      start_period: 20s
+    networks:
+      - cloudshare-net
+
+  node2:
+    build: .
+    image: cloudshare-node:latest
+    container_name: cloudshare-node2
+    depends_on:
+      minio-init:
+        condition: service_completed_successfully
+    environment:
+      ENVIRONMENT: ${ENVIRONMENT:-development}
+      NODE_ID: node2
+      NODE_PRIORITY: "20"
+      NODE_PORT: "5000"
+      PEERS: "node1"
+      PEER_PRIORITIES: "node1=10"
+      S3_BUCKET: ${S3_BUCKET:-cloudshare-it332-local}
+      S3_PREFIX: ${S3_PREFIX:-uploads/}
+      AWS_REGION: ${AWS_REGION:-us-east-1}
+      S3_ENDPOINT_URL: ${S3_ENDPOINT_URL:-http://minio:9000}
+      AWS_ACCESS_KEY_ID: ${MINIO_ROOT_USER:-cloudshare}
+      AWS_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:-cloudshare-local-secret}
+      S3_SERVER_SIDE_ENCRYPTION: ${S3_SERVER_SIDE_ENCRYPTION:-}
+      HEARTBEAT_INTERVAL_SECONDS: ${HEARTBEAT_INTERVAL_SECONDS:-2}
+      FAILURE_TIMEOUT_SECONDS: ${FAILURE_TIMEOUT_SECONDS:-6}
+      ELECTION_TIMEOUT_SECONDS: ${ELECTION_TIMEOUT_SECONDS:-6}
+      MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-25}
+      INTERNAL_TOKEN: ${INTERNAL_TOKEN:-local-dev-token-used-only-for-docker-network}
+    ports:
+      - "8001:5000"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:5000/healthz"]
+      interval: 15s
+      timeout: 4s
+      retries: 3
+      start_period: 20s
+    networks:
+      - cloudshare-net
+
+  # Same reverse proxy as production, so the bonus requirement can be shown
+  # locally: http://localhost
+  nginx:
+    image: nginx:1.27-alpine
+    container_name: cloudshare-nginx
+    depends_on:
+      node1:
+        condition: service_healthy
+      node2:
+        condition: service_healthy
+    ports:
+      - "80:80"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/healthz"]
+      interval: 15s
+      timeout: 4s
+      retries: 3
+      start_period: 10s
+    profiles:
+      - bonus
+    networks:
+      - cloudshare-net
+
+networks:
+  cloudshare-net:
+    driver: bridge
+
+volumes:
+  cloudshare-minio-data:

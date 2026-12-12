@@ -152,12 +152,16 @@ class S3Service:
     def upload(self, file_stream, key: str, content_type: str) -> str:
         if not self.bucket:
             raise StorageUnavailable(REASON_BUCKET_MISSING, "S3_BUCKET is not configured")
+        extra_args = {"ContentType": content_type}
+        encryption = (getattr(self.config, "S3_SERVER_SIDE_ENCRYPTION", "") or "").strip()
+        if encryption:
+            extra_args["ServerSideEncryption"] = encryption
         try:
             self._client.upload_fileobj(
                 file_stream,
                 self.bucket,
                 key,
-                ExtraArgs={"ContentType": content_type, "ServerSideEncryption": "AES256"},
+                ExtraArgs=extra_args,
             )
         except (BotoCoreError, ClientError) as exc:
             reason = _classify(exc)
