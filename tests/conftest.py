@@ -65,6 +65,24 @@ def s3_stub(monkeypatch):
     service.build_key.side_effect = lambda name: f"uploads/{name}"
     service.presigned_url.return_value = "https://example.invalid/presigned"
 
+    # Companion upload records (notes) live in an in-memory dict for tests.
+    metadata_store: dict[str, dict] = {}
+
+    def save_metadata(key, record):
+        metadata_key = f"uploads/meta/{key.rsplit('/', 1)[-1]}.json"
+        metadata_store[metadata_key] = dict(record)
+        return metadata_key
+
+    def read_metadata(key):
+        metadata_key = f"uploads/meta/{key.rsplit('/', 1)[-1]}.json"
+        record = metadata_store.get(metadata_key)
+        return dict(record) if record else None
+
+    service.save_metadata.side_effect = save_metadata
+    service.read_metadata.side_effect = read_metadata
+    service.metadata_prefix.return_value = "uploads/meta/"
+    service.metadata_key.side_effect = lambda key: f"uploads/meta/{key.rsplit('/', 1)[-1]}.json"
+
     monkeypatch.setattr("app.routes.upload.S3Service", lambda: service)
     return service
 

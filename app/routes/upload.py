@@ -10,7 +10,9 @@ fields carry the machine-readable result (``status: "uploaded"``), so no API
 consumer depends on the 2xx variant.
 """
 
+import json
 import logging
+import re
 import threading
 import time
 
@@ -27,7 +29,13 @@ from app.services.s3_service import (
     S3Service,
     StorageUnavailable,
 )
-from app.utils.validators import ValidationError, display_name, validate_upload
+from app.utils.validators import (
+    ValidationError,
+    display_name,
+    extension_of,
+    sanitize_notes,
+    validate_upload,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -80,6 +88,44 @@ def _reject(exc: ValidationError):
     )
 
 
+_MAX_DIMENSION = 100_000
+
+
+def _parse_dimensions(raw: str | None) -> dict | None:
+    """Parse the optional image dimensions reported by the browser.
+
+    Shape: ``{"width": 1920, "height": 1080}``. Invalid values are ignored rather
+    than rejecting an otherwise valid upload: dimensions are descriptive metadata.
+    """
+    if not raw:
+        return None
+    try:
+        payload = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    try:
+        width = int(payload.get("width"))
+        height = int(payload.get("height"))
+    except (TypeError, ValueError):
+        return None
+    if not (0 < width <= _MAX_DIMENSION and 0 < height <= _MAX_DIMENSION):
+        return None
+    return {"width": width, "height": height}
+
+
+_SAFE_ISO = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$")
+
+
+def _parse_selected_at(raw: str | None) -> str | None:
+    """Accept only an ISO-8601 timestamp from the browser, otherwise drop it."""
+    value = (raw or "").strip()
+    if value and len(value) <= 40 and _SAFE_ISO.match(value):
+        return value
+    return None
+
+
 def _storage_error(exc: StorageUnavailable, action: str):
     """Log the real cause, return a safe 503 body."""
     logger.error("%s failed (reason=%s): %s", action, exc.reason, exc.detail)
@@ -115,6 +161,7 @@ def upload_file():
 
     try:
         safe_name, content_type = validate_upload(raw_name, size_bytes)
+        notes = sanitize_notes(request.form.get("notes"))
     except ValidationError as exc:
         return _reject(exc)
 
@@ -169,13 +216,43 @@ def upload_file():
     total = _count_upload()
     logger.info("Upload %s verified on %s (%d bytes)", key, served_by, proof["size"])
 
+    display = display_name(raw_name)
+    dimensions = _parse_dimensions(request.form.get("image_dimensions"))
+    selected_at = _parse_selected_at(request.form.get("selected_at"))
+    uploaded_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+    # The optional record travels beside the file as a small JSON object. The
+    # uploaded bytes are untouched; a failure here never invalidates the upload.
+    record = {
+        "object_key": key,
+        "original_name": safe_name,
+        "display_name": display,
+        "extension": extension_of(safe_name),
+        "content_type": content_type,
+        "size_bytes": proof["size"],
+        "notes": notes,
+        "node": served_by,
+        "bucket": service.bucket,
+        "selected_at": selected_at,
+        "uploaded_at": uploaded_at,
+        "image_dimensions": dimensions,
+    }
+    metadata_saved = False
+    try:
+        saved_record = service.save_metadata(key, record)
+        metadata_saved = True
+    except StorageUnavailable as exc:
+        logger.warning("Upload succeeded but metadata write failed for key=%s: %s", key, exc.detail)
+        saved_record = None
+
     body = {
         "status": "uploaded",
         "node": served_by,
         "bucket": service.bucket,
         "object_key": key,
         "original_name": safe_name,
-        "display_name": display_name(raw_name),
+        "display_name": display,
+        "extension": extension_of(safe_name),
         "content_type": content_type,
         "size_bytes": proof["size"],
         "etag": proof["etag"],
@@ -187,6 +264,12 @@ def upload_file():
         "download_url": download_url,
         "download_url_available": download_url is not None,
         "download_url_expires_seconds": PRESIGN_TTL_SECONDS if download_url else None,
+        "notes": notes,
+        "image_dimensions": dimensions,
+        "selected_at": selected_at,
+        "uploaded_at": uploaded_at,
+        "metadata_saved": metadata_saved,
+        "metadata_key": saved_record,
     }
     if download_url is None:
         body["warning"] = "Upload succeeded, but the download link could not be generated yet."
@@ -196,12 +279,16 @@ def upload_file():
         {
             "object_key": key,
             "original_name": safe_name,
-            "display_name": display_name(raw_name),
+            "display_name": display,
             "size_bytes": proof["size"],
             "content_type": content_type,
             "etag": proof["etag"],
             "node": served_by,
             "download_url": download_url,
+            "notes": notes,
+            "extension": extension_of(safe_name),
+            "image_dimensions": dimensions,
+            "uploaded_at": uploaded_at,
         }
     )
     return jsonify(body), 200

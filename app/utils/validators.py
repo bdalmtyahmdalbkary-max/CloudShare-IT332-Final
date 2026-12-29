@@ -28,6 +28,7 @@ travels in the body's ``code`` field:
     too_large           payload above MAX_UPLOAD_MB
     content_mismatch    bytes do not match the declared extension
     corrupted_file      structurally incomplete file (e.g. a truncated PDF)
+    notes_too_long      optional file notes above MAX_NOTES_LENGTH
 """
 
 import os
@@ -75,6 +76,10 @@ CODE_EMPTY_FILE = "empty_file"
 CODE_TOO_LARGE = "too_large"
 CODE_CONTENT_MISMATCH = "content_mismatch"
 CODE_CORRUPTED = "corrupted_file"
+CODE_NOTES_TOO_LONG = "notes_too_long"
+
+# Optional per-file notes travel with the upload record, never inside the file.
+MAX_NOTES_LENGTH = 500
 
 # The PDF header may legally appear anywhere in the first 1024 bytes.
 PDF_HEADER_WINDOW = 1024
@@ -165,6 +170,31 @@ def sniff_family(head: bytes, tail: bytes = b"") -> str | None:
     if head[:4] in (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08"):
         return "zip"
     return None
+
+
+def extension_of(name: str) -> str:
+    """Lowercased extension of a (sanitised) name, e.g. ``.pdf``."""
+    return os.path.splitext(name or "")[1].lower()
+
+
+def sanitize_notes(raw: str | None) -> str:
+    """Normalise the optional notes field: keep user text, drop control chars.
+
+    Notes are metadata attached to the upload record; they never alter the
+    stored payload. Newlines are preserved so multi-line descriptions survive.
+    """
+    text = (raw or "").replace("\r\n", "\n").replace("\r", "\n")
+    cleaned = "".join(
+        char
+        for char in text
+        if char in ("\n", "\t") or (char.isprintable() and unicodedata.category(char) != "Cf")
+    ).strip()
+    if len(cleaned) > MAX_NOTES_LENGTH:
+        raise ValidationError(
+            f"File notes exceed {MAX_NOTES_LENGTH} characters.",
+            CODE_NOTES_TOO_LONG,
+        )
+    return cleaned
 
 
 def _extension_of(safe_name: str) -> str:

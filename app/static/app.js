@@ -313,8 +313,16 @@
       meta.className = "file-meta";
       const name = document.createElement("span");
       name.className = "file-name";
-      name.textContent = shortKey(object.key);
+      name.textContent = object.display_name || shortKey(object.key);
+      name.title = object.display_name || object.key;
       meta.append(name);
+      if (object.notes) {
+        const note = document.createElement("span");
+        note.className = "file-note";
+        note.textContent = `📝 ${object.notes}`;
+        note.title = object.notes;
+        meta.append(note);
+      }
       wrap.append(meta);
       file.append(wrap);
 
@@ -416,13 +424,14 @@
 
   const ERROR_TEXT = {
     invalid_name: "اسم الملف غير صالح. أعد تسميته وحاول مرة أخرى.",
-    unsupported_type: "نوع الملف غير مدعوم. المسموح: PDF وPNG وJPG وJPEG.",
+    unsupported_type: "نوع الملف غير مدعوم. المسموح: PDF وPNG وJPG وJPEG وWebP وTXT وCSV وJSON وMD وZIP وDOCX.",
     empty_file: "الملف فارغ (0 بايت)، لا يوجد ما يُرفع.",
     too_large: `حجم الملف يتجاوز الحد المسموح (${cfg.maxUploadMb || 25} م.ب).`,
     content_mismatch: "محتوى الملف لا يطابق امتداده — يبدو أنه أُعيدت تسميته.",
     corrupted_file: "ملف PDF تالف أو غير مكتمل ولا يمكن قبوله.",
     missing_file: "لم يصل أي ملف إلى الخادم.",
     verification_failed: "تم الرفع لكن فحص الحجم في S3 لم يطابق.",
+    notes_too_long: `الملاحظات طويلة جداً — الحد ${cfg.maxNotesLength || 500} حرفاً.`,
   };
 
   const STORAGE_TEXT = {
@@ -433,67 +442,295 @@
     unknown: "التخزين غير متاح مؤقتاً. أعد المحاولة.",
   };
 
+  /* Real MIME type from the extension — the browser's claim is displayed but
+     never trusted. Mirrors ALLOWED_CONTENT_TYPES on the server. */
+  const MIME_BY_EXT = {
+    ".pdf": "application/pdf",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".txt": "text/plain",
+    ".csv": "text/csv",
+    ".json": "application/json",
+    ".md": "text/markdown",
+    ".zip": "application/zip",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  };
+
+  const KIND_LABEL = {
+    pdf: "مستند PDF",
+    image: "صورة",
+    other: "ملف",
+  };
+
+  const fmtDateTime = (date) => {
+    if (!date || Number.isNaN(date.getTime())) return "—";
+    return date.toLocaleString("ar", {
+      dateStyle: "medium",
+      timeStyle: "medium",
+      hour12: false,
+    });
+  };
+
+  const fmtDims = (dims) => (dims && dims.width && dims.height ? `${dims.width} × ${dims.height} px` : "—");
+
+  /* Magic bytes: the same signatures the server validates. Detecting them here
+     lets the information card flag "content mismatch" before the upload. */
+  async function sniffFileFamily(file) {
+    const sample = await file.slice(0, 1024).arrayBuffer();
+    const bytes = new Uint8Array(sample);
+    const starts = (sig, offset) => sig.every((byte, index) => bytes[(offset || 0) + index] === byte);
+    if (starts([0x25, 0x50, 0x44, 0x46, 0x2d])) return "pdf";
+    if (starts([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) return "png";
+    if (starts([0xff, 0xd8, 0xff])) return "jpeg";
+    if (starts([0x52, 0x49, 0x46, 0x46]) && starts([0x57, 0x45, 0x42, 0x50], 8)) return "webp";
+    if (starts([0x50, 0x4b, 0x03, 0x04]) || starts([0x50, 0x4b, 0x05, 0x06]) || starts([0x50, 0x4b, 0x07, 0x08])) return "zip";
+    return null;
+  }
+
+  const SIGNATURE_FAMILY = {
+    ".pdf": "pdf",
+    ".png": "png",
+    ".jpg": "jpeg",
+    ".jpeg": "jpeg",
+    ".webp": "webp",
+    ".zip": "zip",
+    ".docx": "zip",
+  };
+
   function initUpload() {
     const dropzone = $("dropzone");
     const input = $("file-input");
     if (!dropzone || !input) return;
 
-    const selected = $("selected");
-    const selName = $("sel-name");
-    const selSize = $("sel-size");
-    const selIcon = $("sel-icon");
-    const startBtn = $("start-upload");
+    const card = $("file-card");
+    const preview = $("fc-preview");
+    const thumb = $("fc-thumb");
+    const icon = $("fc-icon");
+    const nameEl = $("fc-name");
+    const kindEl = $("fc-kind");
+    const extEl = $("fc-ext");
+    const statusEl = $("fc-status");
+    const errorBox = $("fc-error");
+    const errorText = $("fc-error-text");
+    const fullName = $("fc-fullname");
+    const typeEl = $("fc-type");
+    const ext2El = $("fc-extension");
+    const sizeEl = $("fc-size");
+    const selectedEl = $("fc-selected");
+    const dimsRow = $("fc-dims-row");
+    const dimsEl = $("fc-dims");
+    const mimeEl = $("fc-mime");
+    const stateEl = $("fc-state");
+    const notesInput = $("file-notes");
+    const notesCount = $("notes-count");
     const clearBtn = $("clear-file");
+    const startBtn = $("start-upload");
+    const uploadBox = $("upload-progress");
+    const uploadName = $("upl-progress-name");
+    const uploadPct = $("upl-progress-pct");
     const progress = $("progress");
     const bar = $("progress-bar");
     const progressText = $("progress-text");
-    const proof = $("proof");
+    const successCard = $("success-card");
     const history = $("upload-history");
+    const maxNotes = cfg.maxNotesLength || 500;
 
     let pending = null;
+    let pendingInfo = null;
     let busy = false;
+    let previewUrl = null;
+    let infoToken = 0;
 
     const setBusy = (value) => {
       busy = value;
       if (startBtn) startBtn.disabled = value;
+      if (clearBtn) clearBtn.disabled = value;
+      if (notesInput) notesInput.disabled = value;
       dropzone.classList.toggle("is-busy", value);
+      if (startBtn) startBtn.innerHTML = value ? "جارٍ الرفع…" : `${iconSvg()} رفع الملف إلى السحابة`;
     };
 
-    const resetProof = () => {
-      if (proof) proof.hidden = true;
+    const iconSvg = () =>
+      '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4m0 0L7.5 8.5M12 4l4.5 4.5"/><path d="M4 15v3a2.5 2.5 0 002.5 2.5h11A2.5 2.5 0 0020 18v-3"/></svg>';
+
+    const releasePreview = () => {
+      if (previewUrl) {
+        URL.revokeObjectURL(previewUrl);
+        previewUrl = null;
+      }
+      if (thumb) thumb.removeAttribute("src");
+      if (preview) preview.hidden = true;
+    };
+
+    const resetProgress = () => {
+      if (uploadBox) uploadBox.hidden = true;
       if (progress) progress.hidden = true;
       if (progressText) progressText.hidden = true;
       if (bar) bar.style.width = "0%";
+      if (progress) progress.setAttribute("aria-valuenow", "0");
     };
 
-    const showSelected = (file) => {
-      pending = file;
-      if (!selected) return;
-      selected.hidden = false;
-      selName.textContent = file.name;
-      const kind = kindOf(file.name);
-      selSize.textContent = `${fmtBytes(file.size)} · ${kind === "pdf" ? "مستند PDF" : kind === "image" ? "صورة" : "ملف"}`;
-      selIcon.className = `file-ico is-${kind}`;
-      selIcon.innerHTML = ICONS[kind];
-      resetProof();
+    const resetSuccess = () => {
+      if (successCard) successCard.hidden = true;
     };
 
-    const clearSelected = () => {
-      pending = null;
-      if (selected) selected.hidden = true;
-      input.value = "";
-      resetProof();
+    const setStatus = (state, text) => {
+      if (statusEl) {
+        statusEl.className = `badge ${state}`;
+        statusEl.textContent = text;
+      }
+      if (stateEl) {
+        stateEl.textContent = text;
+      }
     };
 
-    const clientProblem = (file) => {
-      if (!file) return "لم يتم اختيار ملف.";
+    const setProblem = (message) => {
+      if (errorBox) {
+        errorBox.hidden = !message;
+        errorBox.classList.toggle("is-bad", Boolean(message));
+      }
+      if (errorText) errorText.textContent = message || "";
+    };
+
+    const markInvalid = (message) => {
+      pendingInfo = { ...(pendingInfo || {}), valid: false, problem: message };
+      setStatus("is-bad", "غير صالح");
+      setProblem(message);
+      if (startBtn) startBtn.disabled = true;
+    };
+
+    const updateNotesCount = () => {
+      if (!notesCount || !notesInput) return;
+      notesCount.textContent = `${notesInput.value.length} / ${maxNotes}`;
+    };
+
+    /* Client-side pre-check: mirrors the server's validators so the card can show
+       a clear Arabic reason immediately. The server re-validates every byte. */
+    const validateSelection = async (file, token) => {
+      const ext = extOf(file.name);
+      const allowed = cfg.allowedExtensions || [".pdf", ".png", ".jpg", ".jpeg"];
+      const mime = MIME_BY_EXT[ext] || file.type || "application/octet-stream";
+
+      if (!file.name || !file.name.trim()) return "اسم الملف غير صالح.";
+      if (!allowed.includes(ext)) {
+        return `نوع الملف غير مدعوم (${ext || "بدون امتداد"}). المسموح: ${allowed.join(" ")}`;
+      }
       if (!file.size) return ERROR_TEXT.empty_file;
       if (file.size > (cfg.maxUploadBytes || (cfg.maxUploadMb || 25) * 1024 * 1024)) {
         return ERROR_TEXT.too_large;
       }
-      const allowed = cfg.allowedExtensions || [".pdf", ".png", ".jpg", ".jpeg"];
-      if (!allowed.includes(extOf(file.name))) return ERROR_TEXT.unsupported_type;
+
+      const expected = SIGNATURE_FAMILY[ext];
+      let family = null;
+      try {
+        family = await sniffFileFamily(file);
+      } catch (error) {
+        family = null;
+      }
+      if (token !== infoToken) return null; // a newer selection superseded this one
+      if (expected && family !== expected) {
+        return ERROR_TEXT.content_mismatch;
+      }
+      if (!expected) {
+        // Text formats: NUL bytes mean the content is binary, not text.
+        try {
+          const head = new Uint8Array(await file.slice(0, 1024).arrayBuffer());
+          if (head.includes(0)) return ERROR_TEXT.content_mismatch;
+        } catch (error) {
+          /* unreadable sample: the server remains the authority */
+        }
+      }
       return null;
+    };
+
+    const fillCard = async (file) => {
+      pending = file;
+      pendingInfo = { file, valid: false, dims: null, mime: null, ext: extOf(file.name), kind: kindOf(file.name) };
+      const token = ++infoToken;
+      const selectedAt = new Date();
+
+      setProblem("");
+      resetProgress();
+      resetSuccess();
+      updateNotesCount();
+
+      const kind = kindOf(file.name);
+      const ext = extOf(file.name);
+      const extLabel = (ext.replace(".", "") || "—").toUpperCase();
+      const mime = MIME_BY_EXT[ext] || file.type || "application/octet-stream";
+      pendingInfo.mime = mime;
+
+      if (card) card.hidden = false;
+      if (nameEl) nameEl.textContent = file.name;
+      if (fullName) fullName.textContent = file.name;
+      if (kindEl) kindEl.textContent = KIND_LABEL[kind] || "ملف";
+      if (extEl) extEl.textContent = extLabel;
+      if (ext2El) ext2El.textContent = extLabel;
+      if (typeEl) typeEl.textContent = KIND_LABEL[kind] || "ملف";
+      if (sizeEl) sizeEl.textContent = `${fmtBytes(file.size)} (${fmtNum(file.size)} بايت)`;
+      if (selectedEl) selectedEl.textContent = fmtDateTime(selectedAt);
+      if (mimeEl) mimeEl.textContent = `${mime}${file.type && file.type !== mime ? ` · المتصفح: ${file.type}` : ""}`;
+
+      // Preview: a real thumbnail for images, an icon for documents.
+      releasePreview();
+      if (kind === "image") {
+        if (preview) preview.hidden = false;
+        if (icon) icon.hidden = true;
+        previewUrl = URL.createObjectURL(file);
+        thumb.src = previewUrl;
+        thumb.onerror = () => {
+          if (preview) preview.hidden = true;
+          if (icon) icon.hidden = false;
+        };
+      } else if (icon) {
+        icon.hidden = false;
+        icon.className = `file-ico is-${kind}`;
+        icon.innerHTML = ICONS[kind] || ICONS.other;
+      }
+
+      if (dimsRow) dimsRow.hidden = true;
+      if (dimsEl) dimsEl.textContent = "—";
+      if (kind === "image") {
+        const image = new Image();
+        image.onload = () => {
+          if (token !== infoToken) return;
+          const dims = { width: image.naturalWidth, height: image.naturalHeight };
+          pendingInfo.dims = dims;
+          if (dimsRow) dimsRow.hidden = false;
+          if (dimsEl) dimsEl.textContent = fmtDims(dims);
+        };
+        image.src = previewUrl;
+      }
+
+      setStatus("is-info", "جارٍ التحقق…");
+      if (startBtn) startBtn.disabled = true;
+
+      const problem = await validateSelection(file, token);
+      if (token !== infoToken) return;
+      if (problem) {
+        markInvalid(problem);
+        return;
+      }
+      if (startBtn) startBtn.disabled = false;
+      setStatus("is-ok", "جاهز للرفع");
+      pendingInfo.valid = true;
+      pendingInfo.selectedAt = selectedAt.toISOString();
+    };
+
+    const clearSelected = () => {
+      infoToken += 1;
+      pending = null;
+      pendingInfo = null;
+      input.value = "";
+      if (card) card.hidden = true;
+      releasePreview();
+      setProblem("");
+      resetProgress();
+      if (startBtn) startBtn.disabled = true;
+      updateNotesCount();
+      if (notesInput) notesInput.value = "";
     };
 
     const addHistory = (entry) => {
@@ -512,7 +749,7 @@
       name.textContent = entry.name;
       const meta = document.createElement("p");
       meta.className = "selected-size";
-      meta.textContent = `${fmtBytes(entry.size)} · ${entry.node || cfg.nodeId}`;
+      meta.textContent = `${fmtBytes(entry.size)} · ${entry.node || cfg.nodeId}${entry.notes ? " · " + entry.notes : ""}`;
       body.append(name, meta);
       row.append(body);
       const badge = document.createElement("span");
@@ -522,22 +759,39 @@
       history.prepend(row);
     };
 
-    const showProof = (body) => {
-      if (!proof) return;
-      proof.hidden = false;
-      $("p-key").textContent = body.object_key;
-      $("p-bucket").textContent = body.bucket;
-      $("p-type").textContent = body.content_type;
+    const showSuccess = (body, file) => {
+      if (!successCard) return;
+      successCard.hidden = false;
+      $("p-name").textContent = body.display_name || file.name;
+      $("p-type").textContent = `${KIND_LABEL[kindOf(file.name)] || "ملف"} · ${body.content_type}`;
       $("p-size").textContent = `${fmtBytes(body.size_bytes)} (${fmtNum(body.size_bytes)} بايت)`;
+      const notes = $("p-notes");
+      notes.textContent = body.notes ? body.notes : "لا ملاحظات";
+      notes.className = body.notes ? "" : "muted";
+      $("p-bucket").textContent = body.bucket || "—";
+      $("p-key").textContent = body.object_key || "—";
+      $("p-node").textContent = body.node || "—";
       $("p-etag").textContent = body.etag || "—";
-      $("p-node").textContent = body.node;
-      const linkRow = $("p-link-row");
+      const verified = $("p-verified");
+      if (verified) {
+        verified.className = `badge ${body.verified_in_s3 ? "is-ok" : "is-bad"}`;
+        verified.innerHTML = `${body.verified_in_s3 ? ICONS.check : ICONS.alert} ${
+          body.verified_in_s3 ? "موجود في S3 (مطابقة head_object)" : "لم يُتحقق"
+        }`;
+      }
       const link = $("p-link");
+      const linkRow = $("p-link-row");
       if (body.download_url) {
         linkRow.hidden = false;
         link.href = body.download_url;
-      } else if (linkRow) {
+      } else {
         linkRow.hidden = true;
+      }
+      const sub = $("success-sub");
+      if (sub) {
+        sub.textContent = body.metadata_saved
+          ? "تم الحفظ والتحقق من الكائن، وحُفظت الملاحظات مع سجل الرفع."
+          : "تم الحفظ والتحقق من الكائن داخل Amazon S3.";
       }
     };
 
@@ -546,23 +800,42 @@
         toast("warn", "رفع قيد التنفيذ", "انتظر انتهاء العملية الحالية قبل إرسال ملف آخر.");
         return;
       }
-      const problem = clientProblem(file);
-      if (problem) {
-        toast("err", "ملف مرفوض", problem);
-        addHistory({ name: file ? file.name : "—", size: file ? file.size : 0, ok: false });
+      if (!file || !pendingInfo) return;
+      if (!pendingInfo.valid) {
+        toast("err", "ملف مرفوض", pendingInfo.problem || "الملف لم يجتز التحقق.");
+        return;
+      }
+      const notes = notesInput ? notesInput.value.trim() : "";
+      if (notes.length > maxNotes) {
+        toast("err", "ملاحظات طويلة", ERROR_TEXT.notes_too_long);
         return;
       }
 
       const data = new FormData();
       data.append("file", file, file.name);
+      data.append("notes", notes);
+      if (pendingInfo.selectedAt) data.append("selected_at", pendingInfo.selectedAt);
+      if (pendingInfo.dims) {
+        data.append("image_dimensions", JSON.stringify(pendingInfo.dims));
+      }
 
       setBusy(true);
-      resetProof();
-      if (progress) progress.hidden = false;
+      resetSuccess();
+      setProblem("");
+      resetProgress();
+      if (uploadBox) uploadBox.hidden = false;
+      if (progress) {
+        progress.hidden = false;
+        progress.setAttribute("aria-valuenow", "0");
+      }
+      if (bar) bar.style.width = "0%";
+      if (uploadName) uploadName.textContent = file.name;
+      if (uploadPct) uploadPct.textContent = "0%";
       if (progressText) {
         progressText.hidden = false;
         progressText.textContent = `جارٍ رفع ${file.name}…`;
       }
+      setStatus("is-info", "جارٍ الرفع…");
 
       const request = new XMLHttpRequest();
       request.open("POST", "/upload");
@@ -573,7 +846,9 @@
         if (!event.lengthComputable) return;
         const percent = Math.round((event.loaded / event.total) * 100);
         if (bar) bar.style.width = `${percent}%`;
-        if (progressText) progressText.textContent = `جارٍ الرفع ${percent}%`;
+        if (progress) progress.setAttribute("aria-valuenow", String(percent));
+        if (uploadPct) uploadPct.textContent = `${percent}%`;
+        if (progressText) progressText.textContent = `جارٍ الرفع ${percent}% — ${file.name}`;
       });
 
       request.addEventListener("load", () => {
@@ -582,13 +857,29 @@
 
         if (request.status === 200 && body.verified_in_s3) {
           if (bar) bar.style.width = "100%";
+          if (progress) progress.setAttribute("aria-valuenow", "100");
+          if (uploadPct) uploadPct.textContent = "100%";
           if (progressText) {
             progressText.textContent = `تم الحفظ والتحقق في ${body.bucket} — ${fmtBytes(body.size_bytes)}`;
           }
-          showProof(body);
-          toast("ok", "تم رفع الملف", `${shortKey(body.object_key)} مخزَّن ومتحقَّق منه في S3.`);
-          addHistory({ name: file.name, size: body.size_bytes, ok: true, node: body.node });
-          clearSelected();
+          showSuccess(body, file);
+          toast("ok", "تم رفع الملف بنجاح", `${body.display_name || file.name} مخزَّن ومتحقَّق منه في S3.`);
+          addHistory({
+            name: body.display_name || file.name,
+            size: body.size_bytes,
+            ok: true,
+            node: body.node,
+            notes: body.notes,
+          });
+          infoToken += 1;
+          pending = null;
+          pendingInfo = null;
+          input.value = "";
+          if (card) card.hidden = true;
+          releasePreview();
+          if (notesInput) notesInput.value = "";
+          updateNotesCount();
+          if (startBtn) startBtn.disabled = true;
           loadDashboard();
           return;
         }
@@ -607,12 +898,16 @@
           progressText.hidden = false;
           progressText.textContent = message;
         }
+        setStatus("is-bad", "فشل الرفع");
+        setProblem(message);
         toast("err", "فشل الرفع", message);
         addHistory({ name: file.name, size: file.size, ok: false });
       });
 
       request.addEventListener("error", () => {
         setBusy(false);
+        setStatus("is-bad", "فشل الرفع");
+        setProblem("خطأ في الشبكة — لم تستجب العقدة. تحقق من تشغيل الحاوية.");
         toast("err", "خطأ في الشبكة", "لم تستجب العقدة. تحقق من تشغيل الحاوية.");
         addHistory({ name: file.name, size: file.size, ok: false });
       });
@@ -633,11 +928,14 @@
 
     input.addEventListener("change", () => {
       const file = input.files && input.files[0];
-      if (file) showSelected(file);
+      if (file) fillCard(file);
     });
 
-    if (clearBtn) clearBtn.addEventListener("click", clearSelected);
+    if (clearBtn) clearBtn.addEventListener("click", () => { if (!busy) clearSelected(); });
     if (startBtn) startBtn.addEventListener("click", () => pending && upload(pending));
+    if (notesInput) {
+      notesInput.addEventListener("input", updateNotesCount);
+    }
 
     for (const type of ["dragenter", "dragover"]) {
       dropzone.addEventListener(type, (event) => {
@@ -651,27 +949,24 @@
         dropzone.classList.remove("is-over");
       });
     }
-    dropzone.addEventListener("drop", (event) => {
+    const acceptDrop = (event) => {
       event.preventDefault();
       dropzone.classList.remove("is-over");
       if (busy) return;
       const file = event.dataTransfer && event.dataTransfer.files && event.dataTransfer.files[0];
       if (!file) return;
-      showSelected(file);
-      upload(file);
-    });
+      fillCard(file);
+    };
+    dropzone.addEventListener("drop", acceptDrop);
 
     // Drop anywhere on the page is a common expectation on an upload screen.
     document.addEventListener("dragover", (event) => event.preventDefault());
     document.addEventListener("drop", (event) => {
       if (dropzone.contains(event.target)) return;
-      event.preventDefault();
-      if (busy) return;
-      const file = event.dataTransfer && event.dataTransfer.files && event.dataTransfer.files[0];
-      if (!file) return;
-      showSelected(file);
-      upload(file);
+      acceptDrop(event);
     });
+
+    updateNotesCount();
   }
 
   /* ---------- files page ---------- */
@@ -722,11 +1017,19 @@
       meta.className = "file-meta";
       const name = document.createElement("span");
       name.className = "file-name";
-      name.textContent = shortKey(object.key);
+      name.textContent = object.display_name || shortKey(object.key);
+      name.title = object.display_name || object.key;
       const key = document.createElement("span");
       key.className = "file-key";
       key.textContent = object.key;
       meta.append(name, key);
+      if (object.notes) {
+        const note = document.createElement("span");
+        note.className = "file-note";
+        note.textContent = `📝 ${object.notes}`;
+        note.title = object.notes;
+        meta.append(note);
+      }
       wrap.append(meta);
       file.append(wrap);
 

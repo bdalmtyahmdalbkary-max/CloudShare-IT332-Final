@@ -20,8 +20,11 @@ role cannot write to this bucket" need different fixes. The classification is
 logged in full and summarised to the client with a non-sensitive ``reason``.
 """
 
+import json
 import logging
 import os
+import threading
+import time
 import uuid
 from datetime import datetime, timezone
 from typing import Optional
@@ -54,6 +57,14 @@ CONNECT_TIMEOUT_SECONDS = 3
 READ_TIMEOUT_SECONDS = 20
 MAX_ATTEMPTS = 2
 PRESIGN_TTL_SECONDS = 900
+
+# Upload records (notes, image dimensions, display name) are stored as separate
+# JSON objects under the same application prefix, so the existing IAM policy
+# (`uploads/*`) already permits them and the uploaded bytes are never touched.
+METADATA_FOLDER = "meta/"
+METADATA_CACHE_SECONDS = 60
+_metadata_cache: dict[str, tuple[float, dict]] = {}
+_metadata_lock = threading.Lock()
 
 _DENIED_CODES = {
     "AccessDenied",
@@ -149,19 +160,109 @@ class S3Service:
         stem, extension = os.path.splitext(safe_name)
         return f"{self.prefix}{stamp}-{uuid.uuid4().hex[:10]}-{stem[:60]}{extension.lower()}"
 
+    # -- upload record (notes) -----------------------------------------------
+
+    def metadata_prefix(self) -> str:
+        return f"{self.prefix}{METADATA_FOLDER}"
+
+    def metadata_key(self, key: str) -> str:
+        return f"{self.metadata_prefix()}{os.path.basename(key)}.json"
+
+    def save_metadata(self, key: str, record: dict) -> str:
+        """Persist the upload record (notes, dimensions, ...) beside the object.
+
+        A companion JSON object keeps the stored payload byte-for-byte intact and
+        survives a page reload. Raises StorageUnavailable so the route can decide
+        whether a missing record invalidates the upload (it does not: the file is
+        already verified in S3).
+        """
+        if not self.bucket:
+            raise StorageUnavailable(REASON_BUCKET_MISSING, "S3_BUCKET is not configured")
+        meta_key = self.metadata_key(key)
+        payload = json.dumps(record, ensure_ascii=False, indent=2).encode("utf-8")
+        try:
+            self._client.put_object(
+                Bucket=self.bucket,
+                Key=meta_key,
+                Body=payload,
+                ContentType="application/json; charset=utf-8",
+                ServerSideEncryption="AES256",
+            )
+        except (BotoCoreError, ClientError) as exc:
+            reason = _classify(exc)
+            logger.error(
+                "S3 metadata write failed (reason=%s) for key=%s: %s", reason, meta_key, exc
+            )
+            raise StorageUnavailable(reason, str(exc)) from exc
+        with _metadata_lock:
+            _metadata_cache[f"{self.bucket}|{meta_key}"] = (time.time(), record)
+        return meta_key
+
+    def read_metadata(self, key: str) -> Optional[dict]:
+        """Return the saved upload record, or None when it is missing/unreadable.
+
+        Best-effort: a missing or malformed companion object must never hide the
+        uploaded file itself from the listing.
+        """
+        if not self.bucket:
+            return None
+        meta_key = self.metadata_key(key)
+        cache_key = f"{self.bucket}|{meta_key}"
+        now = time.time()
+        with _metadata_lock:
+            cached = _metadata_cache.get(cache_key)
+        if cached and now - cached[0] < METADATA_CACHE_SECONDS:
+            return dict(cached[1])
+
+        try:
+            response = self._client.get_object(Bucket=self.bucket, Key=meta_key)
+            raw = response["Body"].read()
+        except (BotoCoreError, ClientError) as exc:
+            code = (
+                str(exc.response.get("Error", {}).get("Code", ""))
+                if isinstance(exc, ClientError)
+                else ""
+            )
+            if code not in _MISSING_BUCKET_CODES:
+                logger.info("Metadata unreadable for key=%s: %s", key, type(exc).__name__)
+            return None
+        except Exception:  # noqa: BLE001 - malformed stub/response must not break listing
+            return None
+
+        if not isinstance(raw, (bytes, bytearray, str)):
+            return None
+        try:
+            data = json.loads(raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw)
+        except (ValueError, UnicodeDecodeError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        with _metadata_lock:
+            _metadata_cache[cache_key] = (now, data)
+        return dict(data)
+
+    def _attach_metadata(self, objects: list[dict]) -> list[dict]:
+        """Attach notes/display metadata to each listed object (best effort)."""
+        for entry in objects:
+            record = self.read_metadata(entry.get("key", "")) or {}
+            entry["display_name"] = record.get("display_name") or os.path.basename(
+                entry.get("key", "")
+            )
+            entry["notes"] = record.get("notes") or ""
+            entry["node"] = record.get("node")
+            entry["uploaded_at"] = record.get("uploaded_at")
+            entry["image_dimensions"] = record.get("image_dimensions")
+        return objects
+
     def upload(self, file_stream, key: str, content_type: str) -> str:
         if not self.bucket:
             raise StorageUnavailable(REASON_BUCKET_MISSING, "S3_BUCKET is not configured")
-        extra_args = {"ContentType": content_type}
-        encryption = (getattr(self.config, "S3_SERVER_SIDE_ENCRYPTION", "") or "").strip()
-        if encryption:
-            extra_args["ServerSideEncryption"] = encryption
         try:
             self._client.upload_fileobj(
                 file_stream,
                 self.bucket,
                 key,
-                ExtraArgs=extra_args,
+                ExtraArgs={"ContentType": content_type, "ServerSideEncryption": "AES256"},
             )
         except (BotoCoreError, ClientError) as exc:
             reason = _classify(exc)
@@ -209,19 +310,25 @@ class S3Service:
             raise StorageUnavailable(reason, str(exc)) from exc
 
         objects = []
+        meta_prefix = self.metadata_prefix()
         for item in response.get("Contents", []):
+            item_key = item.get("Key", "")
+            # Companion JSON records are bookkeeping, not user files: hide them
+            # from the listing so counts and the files table stay truthful.
+            if item_key.startswith(meta_prefix):
+                continue
             last_modified = item.get("LastModified")
             objects.append(
                 {
-                    "key": item.get("Key", ""),
+                    "key": item_key,
                     "size_bytes": int(item.get("Size", 0)),
                     "etag": str(item.get("ETag", "")).strip('"'),
                     "last_modified": last_modified.isoformat() if last_modified else None,
-                    "download_url": self._safe_presign(item.get("Key", "")),
+                    "download_url": self._safe_presign(item_key),
                 }
             )
         objects.sort(key=lambda entry: entry["last_modified"] or "", reverse=True)
-        return objects
+        return self._attach_metadata(objects)
 
     def presigned_url(self, key: str, expires: int = PRESIGN_TTL_SECONDS) -> str:
         try:

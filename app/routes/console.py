@@ -243,6 +243,7 @@ def _client_config() -> dict:
         "maxUploadMb": max_upload_mb,
         "maxUploadBytes": settings.get("MAX_CONTENT_LENGTH", 0),
         "allowedExtensions": sorted(settings.get("ALLOWED_EXTENSIONS") or []),
+        "maxNotesLength": settings.get("MAX_NOTES_LENGTH", 500),
         "bucket": settings.get("S3_BUCKET", ""),
         "prefix": settings.get("S3_PREFIX", ""),
         "endpoint": settings.get("S3_ENDPOINT_URL") or "AWS S3",
@@ -264,6 +265,7 @@ def _render(template: str, active: str, **context):
         endpoint=settings.get("S3_ENDPOINT_URL") or "AWS S3",
         max_upload_mb=settings.get("MAX_CONTENT_LENGTH", 0) // (1024 * 1024),
         allowed_extensions=sorted(settings.get("ALLOWED_EXTENSIONS") or []),
+        max_notes_length=settings.get("MAX_NOTES_LENGTH", 500),
         config_problems=settings.get("CONFIG_PROBLEMS", []),
         **context,
     )
